@@ -1,0 +1,259 @@
+#include <TM1637Display.h>
+#include <Preferences.h>
+
+// ---------- pins ----------
+#define TRIG  5
+#define ECHO  6
+#define CLK   7
+#define DIO   15
+#define LED_R 16
+#define LED_Y 17
+#define LED_G 18
+#define BUZZ  8
+#define BTN   9
+#define SOIL  1     // ADC1
+#define PUMP  10    // MOSFET gate
+
+// ---------- reservoir thresholds (%) ----------
+const float LOW_PCT        = 25.0;
+const float HIGH_PCT       = 80.0;
+const float BUZZ_PCT       = 15.0;
+const float PUMP_MIN_LEVEL = 20.0;   // never pump below this (dry-run protection)
+
+// ---------- soil settings ----------
+int SOIL_DRY = 3000;                 // raw ADC in dry air (calibrate on real sensor)
+int SOIL_WET = 1200;                 // raw ADC in water
+const float SOIL_ON  = 30.0;         // start pumping below this %
+const float SOIL_OFF = 60.0;         // stop pumping at this %
+const unsigned long MAX_RUN_MS  = 10000;   // real use: e.g. 15000
+const unsigned long COOLDOWN_MS = 20000;   // real use: e.g. 300000
+
+// ---------- calibration (cm) ----------
+float dEmpty = 30.0;
+float dFull  = 5.0;
+
+TM1637Display disp(CLK, DIO);
+Preferences prefs;
+
+enum Mode { RUN, CAL_EMPTY, CAL_FULL };
+Mode mode = RUN;
+
+bool buzzFlag = false;
+bool pumpOn = false;
+bool pumpEverStopped = false;
+unsigned long pumpStart = 0, pumpStopT = 0;
+int lastRaw = 0;
+
+const uint8_t SEG_ERR[]  = {0x79, 0x50, 0x50, 0x00};
+const uint8_t SEG_CAL1[] = {0x39, 0x77, 0x38, 0x06};
+const uint8_t SEG_CAL2[] = {0x39, 0x77, 0x38, 0x5B};
+const uint8_t SEG_DONE[] = {0x5E, 0x5C, 0x54, 0x79};
+const uint8_t SEG_BAD[]  = {0x7C, 0x77, 0x5E, 0x00};
+
+// ---------- ultrasonic ----------
+float readOnce() {
+  digitalWrite(TRIG, LOW);  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH); delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  unsigned long us = pulseIn(ECHO, HIGH, 30000);
+  if (us == 0) return -1;
+  return us * 0.0343f / 2.0f;
+}
+
+float readDistanceMedian() {
+  float v[5]; int n = 0;
+  for (int i = 0; i < 5; i++) {
+    float d = readOnce();
+    if (d >= 2 && d <= 450) v[n++] = d;
+    delay(30);
+  }
+  if (n == 0) return -1;
+  for (int i = 0; i < n - 1; i++)
+    for (int j = i + 1; j < n; j++)
+      if (v[j] < v[i]) { float t = v[i]; v[i] = v[j]; v[j] = t; }
+  return v[n / 2];
+}
+
+float toPercent(float d) {
+  float p = (dEmpty - d) / (dEmpty - dFull) * 100.0f;
+  return constrain(p, 0.0f, 100.0f);
+}
+
+// ---------- soil ----------
+float readSoilPct() {
+  long sum = 0;
+  for (int i = 0; i < 16; i++) { sum += analogRead(SOIL); delay(2); }
+  lastRaw = sum / 16;
+  float p = (float)(SOIL_DRY - lastRaw) / (SOIL_DRY - SOIL_WET) * 100.0f;
+  return constrain(p, 0.0f, 100.0f);
+}
+
+// ---------- pump ----------
+void setPump(bool on) {
+  if (on == pumpOn) return;
+  pumpOn = on;
+  digitalWrite(PUMP, on ? HIGH : LOW);
+  if (on) pumpStart = millis();
+  else { pumpStopT = millis(); pumpEverStopped = true; }
+  Serial.println(on ? ">>> PUMP ON" : ">>> PUMP OFF");
+}
+
+void pumpLogic(bool levelOk, float lvl, float soil) {
+  if (pumpOn) {
+    if (!levelOk || lvl < PUMP_MIN_LEVEL) { Serial.println("Stop: low water"); setPump(false); }
+    else if (soil >= SOIL_OFF)            { Serial.println("Stop: soil wet enough"); setPump(false); }
+  } else {
+    bool cooled = !pumpEverStopped || (millis() - pumpStopT >= COOLDOWN_MS);
+    if (levelOk && lvl >= PUMP_MIN_LEVEL && soil < SOIL_ON && cooled) setPump(true);
+  }
+}
+
+// ---------- button ----------
+int buttonEvent() {
+  static bool down = false;
+  static unsigned long t0 = 0;
+  bool pressed = (digitalRead(BTN) == LOW);
+  if (pressed && !down) { down = true; t0 = millis(); }
+  if (!pressed && down) {
+    down = false;
+    unsigned long d = millis() - t0;
+    if (d > 1500) return 2;
+    if (d > 40)   return 1;
+  }
+  return 0;
+}
+
+// ---------- outputs ----------
+void setLeds(float pct) {
+  digitalWrite(LED_R, pct < LOW_PCT);
+  digitalWrite(LED_G, pct > HIGH_PCT);
+  digitalWrite(LED_Y, pct >= LOW_PCT && pct <= HIGH_PCT);
+}
+
+void allLedsOff() {
+  digitalWrite(LED_R, LOW); digitalWrite(LED_Y, LOW); digitalWrite(LED_G, LOW);
+}
+
+void updateBuzzer(bool active) {
+  static unsigned long last = 0;
+  static bool on = false;
+  if (active) {
+    if (millis() - last > (on ? 150 : 850)) {
+      on = !on; last = millis();
+      if (on) tone(BUZZ, 2000); else noTone(BUZZ);
+    }
+  } else if (on) { noTone(BUZZ); on = false; }
+}
+
+void showSoil(int m) {
+  m = constrain(m, 0, 100);
+  uint8_t seg[4] = {
+    0x6D,                              // "S"
+    disp.encodeDigit(m / 100),
+    disp.encodeDigit((m / 10) % 10),
+    disp.encodeDigit(m % 10)
+  };
+  disp.setSegments(seg);
+}
+
+// ---------- setup ----------
+void setup() {
+  Serial.begin(115200);
+  pinMode(TRIG, OUTPUT); pinMode(ECHO, INPUT);
+  pinMode(LED_R, OUTPUT); pinMode(LED_Y, OUTPUT); pinMode(LED_G, OUTPUT);
+  pinMode(BUZZ, OUTPUT);  pinMode(BTN, INPUT_PULLUP);
+  pinMode(PUMP, OUTPUT);  digitalWrite(PUMP, LOW);
+  analogReadResolution(12);
+
+  disp.setBrightness(5);
+  disp.showNumberDec(8888);
+  delay(800);
+
+  prefs.begin("tank", false);
+  dEmpty = prefs.getFloat("empty", dEmpty);
+  dFull  = prefs.getFloat("full",  dFull);
+  Serial.printf("Calibration: empty=%.1f cm, full=%.1f cm\n", dEmpty, dFull);
+  Serial.println("Hold button 2 s to calibrate the reservoir.");
+}
+
+// ---------- loop ----------
+void loop() {
+  static unsigned long lastRead = 0;
+  int ev = buttonEvent();
+
+  // hard safety: maximum pump run time
+  if (pumpOn && millis() - pumpStart >= MAX_RUN_MS) {
+    Serial.println("Stop: max run time");
+    setPump(false);
+  }
+
+  if (mode == RUN) {
+    if (ev == 2) {
+      mode = CAL_EMPTY;
+      setPump(false); allLedsOff(); buzzFlag = false; updateBuzzer(false);
+      disp.setSegments(SEG_CAL1);
+      Serial.println("CAL 1/2: set EMPTY level, press button");
+      return;
+    }
+
+    if (millis() - lastRead >= 500) {
+      lastRead = millis();
+      float d = readDistanceMedian();
+      float soil = readSoilPct();
+
+      if (d < 0) {
+        disp.setSegments(SEG_ERR);
+        allLedsOff();
+        buzzFlag = false;
+        pumpLogic(false, 0, soil);          // sensor fault -> pump off
+        Serial.println("No echo / out of range");
+      } else {
+        float lvl = toPercent(d);
+        setLeds(lvl);
+        buzzFlag = (lvl < BUZZ_PCT);
+        pumpLogic(true, lvl, soil);
+
+        if ((millis() / 3000) % 2 == 0) disp.showNumberDec((int)(lvl + 0.5f), false);
+        else                            showSoil((int)(soil + 0.5f));
+
+        Serial.printf("Dist: %.1f cm | Level: %.0f %% | Soil raw: %d -> %.0f %% | Pump: %s\n",
+                      d, lvl, lastRaw, soil, pumpOn ? "ON" : "off");
+      }
+    }
+    updateBuzzer(buzzFlag);
+  }
+
+  else if (mode == CAL_EMPTY) {
+    if (ev == 1) {
+      float d = readDistanceMedian();
+      if (d > 0) {
+        dEmpty = d;
+        Serial.printf("Empty = %.1f cm\n", dEmpty);
+        Serial.println("CAL 2/2: set FULL level, press button");
+        disp.setSegments(SEG_CAL2);
+        mode = CAL_FULL;
+      } else disp.setSegments(SEG_ERR);
+    }
+  }
+
+  else if (mode == CAL_FULL) {
+    if (ev == 1) {
+      float d = readDistanceMedian();
+      if (d > 0 && (dEmpty - d) > 3.0f) {
+        dFull = d;
+        prefs.putFloat("empty", dEmpty);
+        prefs.putFloat("full", dFull);
+        Serial.printf("Full = %.1f cm. Saved.\n", dFull);
+        disp.setSegments(SEG_DONE);
+        delay(1000);
+        mode = RUN;
+        lastRead = 0;
+      } else {
+        Serial.println("Invalid: full must be at least 3 cm closer than empty");
+        disp.setSegments(SEG_BAD);
+        delay(1000);
+        disp.setSegments(SEG_CAL2);
+      }
+    }
+  }
+}
